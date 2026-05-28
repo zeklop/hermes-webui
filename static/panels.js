@@ -40,6 +40,7 @@ const APP_TITLEBAR_KEYS = {
   chat: 'tab_chat', tasks: 'tab_tasks', skills: 'tab_skills',
   memory: 'tab_memory', workspaces: 'tab_workspaces',
   profiles: 'tab_profiles', todos: 'tab_todos', insights: 'tab_insights', logs: 'tab_logs', settings: 'tab_settings',
+  sources: 'tab_sources',
 };
 
 /**
@@ -243,7 +244,7 @@ async function switchPanel(name, opts = {}) {
   // showing-<name> class on <main>; no class means chat (the default).
   const mainEl = document.querySelector('main.main');
   if (mainEl) {
-    ['settings','skills','memory','tasks','kanban','workspaces','profiles','insights','logs'].forEach(p => {
+    ['settings','skills','memory','tasks','kanban','workspaces','profiles','insights','logs','sources'].forEach(p => {
       mainEl.classList.toggle('showing-' + p, nextPanel === p);
     });
   }
@@ -257,6 +258,7 @@ async function switchPanel(name, opts = {}) {
   if (nextPanel === 'todos') loadTodos();
   if (nextPanel === 'insights') await loadInsights();
   if (nextPanel === 'logs') await loadLogs();
+  if (nextPanel === 'sources') await loadSourcesPanel();
   _syncLogsAutoRefresh();
   if (typeof _syncSystemHealthMonitorVisibility === 'function') _syncSystemHealthMonitorVisibility();
   if (nextPanel === 'settings') {
@@ -7976,5 +7978,189 @@ async function _restoreCheckpoint(workspace,checkpoint,message){
     }
   }catch(e){
     showToast(t('checkpoint_restore')+': '+e.message,'error');
+  }
+}
+
+// ── Sources Panel ──
+let _sourcesListCached = [];
+
+async function loadSourcesPanel(force = false) {
+  const tableBody = document.getElementById('sourcesTableBody');
+  const miniStats = document.getElementById('sourcesMiniStats');
+  if (!tableBody || !miniStats) return;
+  
+  if (force) {
+    tableBody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px;">Loading sources...</td></tr>`;
+    miniStats.innerHTML = `<div>Loading stats...</div>`;
+  }
+  
+  try {
+    const data = await api('/api/tg-parser/sources');
+    if (!data || !Array.isArray(data)) {
+      tableBody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--error,#f87171);padding:24px;">Failed to load sources list</td></tr>`;
+      return;
+    }
+    
+    _sourcesListCached = data;
+    
+    const activeCount = data.length;
+    const totalMsgs = data.reduce((sum, s) => sum + (s.message_count || 0), 0);
+    const totalSize = data.reduce((sum, s) => sum + (s.total_size_mb || 0), 0).toFixed(2);
+    
+    miniStats.innerHTML = `
+      <div style="display:flex;justify-content:space-between"><span>Sources:</span><span style="font-weight:bold;color:var(--fg)">${activeCount}</span></div>
+      <div style="display:flex;justify-content:space-between"><span>Total Messages:</span><span style="font-weight:bold;color:var(--fg)">${totalMsgs}</span></div>
+      <div style="display:flex;justify-content:space-between"><span>Total Size:</span><span style="font-weight:bold;color:var(--fg)">${totalSize} MB</span></div>
+    `;
+    
+    renderSourcesTable(data);
+  } catch (e) {
+    tableBody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--error,#f87171);padding:24px;">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderSourcesTable(sources) {
+  const tableBody = document.getElementById('sourcesTableBody');
+  if (!tableBody) return;
+  
+  if (sources.length === 0) {
+    tableBody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px;">No active sources found.</td></tr>`;
+    return;
+  }
+  
+  let html = '';
+  sources.forEach(s => {
+    const isPublic = s.is_public;
+    const badgeClass = isPublic ? 'sources-badge public' : 'sources-badge private';
+    const badgeLabel = isPublic ? 'Public' : 'Private';
+    const target = isPublic ? `@${s.tg_username}` : s.invite_link;
+    const displayTarget = isPublic ? `@${s.tg_username}` : (target && target.length > 30 ? target.slice(0, 30) + '...' : (target || '—'));
+    
+    const newestPost = s.latest_post_at ? new Date(s.latest_post_at).toLocaleString() : '—';
+    const lastShown = s.last_shown_at ? new Date(s.last_shown_at).toLocaleString() : 'Never';
+    
+    html += `
+      <tr class="sources-row" data-id="${s.id}" style="border-bottom:1px solid var(--border)">
+        <td style="padding:12px 16px;vertical-align:middle">
+          <div style="font-weight:bold;color:var(--fg);font-size:13px">${esc(s.title || s.tg_username || 'Private Source')}</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all" title="${esc(target)}">
+            <span class="${badgeClass}" style="margin-right:6px">${badgeLabel}</span>${esc(displayTarget)}
+          </div>
+        </td>
+        <td style="padding:12px 16px;text-align:right;vertical-align:middle;font-weight:500;color:var(--fg)">${s.message_count}</td>
+        <td style="padding:12px 16px;text-align:right;vertical-align:middle;color:var(--text-secondary)">${s.total_size_mb} MB</td>
+        <td style="padding:12px 16px;vertical-align:middle;color:var(--text-secondary);font-size:12px">${newestPost}</td>
+        <td style="padding:12px 16px;vertical-align:middle;color:var(--text-secondary);font-size:12px">${lastShown}</td>
+        <td style="padding:12px 16px;text-align:center;vertical-align:middle">
+          <div style="display:inline-flex;gap:6px">
+            <button onclick="editSourceRetention('${s.id}', ${s.retention_days || 0})" class="panel-head-btn" style="width:auto;height:24px;padding:0 8px;font-size:11px;border:1px solid var(--border);border-radius:4px" title="Days retention">Edit</button>
+            <button onclick="deleteSource('${s.id}', '${esc(s.title || s.tg_username || 'Private Source')}')" class="panel-head-btn danger" style="width:auto;height:24px;padding:0 8px;font-size:11px;color:var(--error,#f87171);border:1px solid rgba(248,113,113,0.2);border-radius:4px" title="Delete source">Delete</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  });
+  tableBody.innerHTML = html;
+}
+
+function filterSourcesTable() {
+  const query = document.getElementById('sourcesSearch').value.toLowerCase().trim();
+  if (!query) {
+    renderSourcesTable(_sourcesListCached);
+    return;
+  }
+  
+  const filtered = _sourcesListCached.filter(s => {
+    const title = (s.title || '').toLowerCase();
+    const username = (s.tg_username || '').toLowerCase();
+    const link = (s.invite_link || '').toLowerCase();
+    return title.includes(query) || username.includes(query) || link.includes(query);
+  });
+  
+  renderSourcesTable(filtered);
+}
+
+async function openSourceCreate() {
+  const value = await showPromptDialog({
+    title: 'Add Source',
+    message: 'Введите @юзернейм публичного канала или инвайт-ссылку для приватного канала:',
+    placeholder: '@channel or t.me/joinchat/...'
+  });
+  
+  if (!value || !value.trim()) return;
+  
+  try {
+    const res = await api('/api/tg-parser/sources', {
+      method: 'POST',
+      body: JSON.stringify({ target: value.trim() })
+    });
+    
+    if (res && (res.success || res.ok)) {
+      showToast('Source added successfully! Resolving peer...');
+      await loadSourcesPanel(true);
+    } else {
+      showToast((res && res.error) || 'Failed to add source', 'error');
+    }
+  } catch (e) {
+    showToast('Add source: ' + e.message, 'error');
+  }
+}
+
+async function editSourceRetention(id, currentDays) {
+  const value = await showPromptDialog({
+    title: 'Days Retention',
+    message: 'Срок хранения сообщений в днях (0 для бесконечного):',
+    value: String(currentDays)
+  });
+  
+  if (value === null) return;
+  const days = parseInt(value, 10);
+  if (isNaN(days) || days < 0) {
+    showToast('Неверное количество дней', 'error');
+    return;
+  }
+  
+  try {
+    const res = await api('/api/tg-parser/sources/retention', {
+      method: 'POST',
+      body: JSON.stringify({ id, retention_days: days })
+    });
+    
+    if (res && (res.success || res.ok)) {
+      showToast('Retention period updated');
+      await loadSourcesPanel(true);
+    } else {
+      showToast((res && res.error) || 'Failed to update retention', 'error');
+    }
+  } catch (e) {
+    showToast('Update retention: ' + e.message, 'error');
+  }
+}
+
+async function deleteSource(id, name) {
+  const ok = await showConfirmDialog({
+    title: 'Delete Source',
+    message: `Вы уверены, что хотите удалить (деактивировать) источник "${name}"?`,
+    confirmLabel: 'Удалить',
+    danger: true,
+    focusCancel: true
+  });
+  
+  if (!ok) return;
+  
+  try {
+    const res = await api('/api/tg-parser/sources/delete', {
+      method: 'POST',
+      body: JSON.stringify({ id })
+    });
+    
+    if (res && (res.success || res.ok)) {
+      showToast('Source deactivated successfully');
+      await loadSourcesPanel(true);
+    } else {
+      showToast((res && res.error) || 'Failed to delete source', 'error');
+    }
+  } catch (e) {
+    showToast('Delete source: ' + e.message, 'error');
   }
 }

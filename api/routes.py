@@ -3788,6 +3788,40 @@ def _serve_manifest(handler) -> bool:
     return j(handler, {"error": "not found"}, status=404)
 
 
+def _get_parser_db_url() -> str:
+    env_path = "/opt/tg-parser/.env"
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("DATABASE_URL="):
+                        val = line.split("=", 1)[1].strip()
+                        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                            val = val[1:-1]
+                        return val
+        except Exception as e:
+            logger.error("Failed to read database url from %s: %s", env_path, e)
+    return "postgresql+asyncpg://postgres:postgres@localhost:5432/tg_parser"
+
+
+def _get_parser_db_conn():
+    import psycopg2
+    db_url = _get_parser_db_url()
+    if "postgresql+asyncpg://" in db_url:
+        db_url = db_url.replace("postgresql+asyncpg://", "postgresql://")
+    elif "postgres+asyncpg://" in db_url:
+        db_url = db_url.replace("postgres+asyncpg://", "postgresql://")
+    
+    # Заменяем хост postgres на localhost для работы вне Docker-окружения
+    if "@postgres:" in db_url:
+        db_url = db_url.replace("@postgres:", "@localhost:")
+    elif "@postgres/" in db_url:
+        db_url = db_url.replace("@postgres/", "@localhost/")
+        
+    return psycopg2.connect(db_url)
+
+
 def handle_get(handler, parsed) -> bool:
     """Handle all GET routes. Returns True if handled, False for 404."""
 
@@ -4559,6 +4593,65 @@ def handle_get(handler, parsed) -> bool:
             },
         )
 
+    if parsed.path == "/api/tg-parser/sources":
+        conn = None
+        cursor = None
+        try:
+            conn = _get_parser_db_conn()
+            cursor = conn.cursor()
+            query = """
+                SELECT 
+                    s.id, 
+                    s.tg_username, 
+                    s.invite_link, 
+                    s.is_public, 
+                    s.title, 
+                    s.active, 
+                    s.priority, 
+                    s.retention_days,
+                    COUNT(m.id) as message_count,
+                    ROUND(COALESCE(SUM(OCTET_LENGTH(m.text)), 0) / 1024.0 / 1024.0, 2) as total_size_mb,
+                    MAX(m.posted_at) as latest_post_at,
+                    (
+                        SELECT MAX(st.last_shown_at) 
+                        FROM shown_topics st 
+                        WHERE s.tg_chat_id IS NOT NULL 
+                          AND st.source_thread_ids::text LIKE '%"' || CAST(s.tg_chat_id AS text) || ':%'
+                    ) as last_shown_at
+                FROM sources s
+                LEFT JOIN messages m ON s.id = m.source_id
+                WHERE s.active = true
+                GROUP BY s.id
+                ORDER BY message_count DESC;
+            """
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            results = []
+            for row in rows:
+                results.append({
+                    "id": str(row[0]),
+                    "tg_username": row[1],
+                    "invite_link": row[2],
+                    "is_public": row[3],
+                    "title": row[4],
+                    "active": row[5],
+                    "priority": row[6],
+                    "retention_days": row[7],
+                    "message_count": row[8],
+                    "total_size_mb": float(row[9]) if row[9] is not None else 0.0,
+                    "latest_post_at": row[10].isoformat() if row[10] is not None else None,
+                    "last_shown_at": row[11].isoformat() if row[11] is not None else None
+                })
+            return j(handler, results)
+        except Exception as e:
+            logger.error("Failed to fetch sources: %s", e)
+            return j(handler, {"error": str(e)}, status=500)
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
+
     if parsed.path == "/api/sessions/search":
         return _handle_sessions_search(handler, parsed)
 
@@ -5070,6 +5163,144 @@ def handle_post(handler, parsed) -> bool:
         from api.session_recovery import repair_safe_session_recovery
         result = repair_safe_session_recovery(SESSION_DIR, state_db_path=_active_state_db_path())
         return j(handler, result, status=200 if result.get("clean") else 409)
+
+    if parsed.path == "/api/tg-parser/sources":
+        input_target = str(body.get("target") or "").strip()
+        priority = int(body.get("priority") or 50)
+        retention_days = body.get("retention_days")
+        if retention_days is not None:
+            try:
+                retention_days = int(retention_days)
+            except ValueError:
+                retention_days = None
+
+        if not input_target:
+            return j(handler, {"error": "Target (username or invite link) is required"}, status=400)
+
+        conn = None
+        cursor = None
+        try:
+            conn = _get_parser_db_conn()
+            cursor = conn.cursor()
+
+            is_public = True
+            tg_username = None
+            invite_link = None
+
+            if "t.me/" in input_target or "telegram.me/" in input_target:
+                if "/joinchat/" in input_target or "/+" in input_target:
+                    is_public = False
+                    invite_link = input_target
+                else:
+                    parts = input_target.split("/")
+                    username = parts[-1].strip()
+                    if "?" in username:
+                        username = username.split("?")[0]
+                    tg_username = username.lower()
+            elif input_target.startswith("@"):
+                tg_username = input_target[1:].strip().lower()
+            elif "+" in input_target or "joinchat" in input_target:
+                is_public = False
+                invite_link = input_target
+            else:
+                tg_username = input_target.strip().lower()
+
+            source_id = str(uuid.uuid4())
+            title = tg_username or ("Private Channel (Pending)" if not is_public else "Pending Source")
+            
+            insert_query = """
+                INSERT INTO sources (
+                    id, source_type, tg_username, invite_link, is_public, title, 
+                    ingest_mode, priority, retention_days, active, resolve_error_count, is_forum
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+            """
+            cursor.execute(insert_query, (
+                source_id,
+                "broadcast_channel",
+                tg_username,
+                invite_link,
+                is_public,
+                title,
+                "polled",
+                priority,
+                retention_days,
+                True,
+                0,
+                False
+            ))
+            conn.commit()
+            return j(handler, {"ok": True, "id": source_id, "title": title})
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error("Failed to add source: %s", e)
+            return j(handler, {"error": str(e)}, status=500)
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
+
+    if parsed.path == "/api/tg-parser/sources/retention":
+        source_id = body.get("id")
+        retention_days = body.get("retention_days")
+        if not source_id:
+            return j(handler, {"error": "Source ID is required"}, status=400)
+        
+        if retention_days is not None:
+            try:
+                retention_days = int(retention_days)
+                if retention_days <= 0:
+                    retention_days = None
+            except ValueError:
+                retention_days = None
+
+        conn = None
+        cursor = None
+        try:
+            conn = _get_parser_db_conn()
+            cursor = conn.cursor()
+            update_query = "UPDATE sources SET retention_days = %s WHERE id = %s"
+            cursor.execute(update_query, (retention_days, source_id))
+            conn.commit()
+            return j(handler, {"ok": True})
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error("Failed to update retention: %s", e)
+            return j(handler, {"error": str(e)}, status=500)
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
+
+    if parsed.path == "/api/tg-parser/sources/delete":
+        source_id = body.get("id")
+        if not source_id:
+            return j(handler, {"error": "Source ID is required"}, status=400)
+
+        conn = None
+        cursor = None
+        try:
+            conn = _get_parser_db_conn()
+            cursor = conn.cursor()
+            update_query = "UPDATE sources SET active = false, deactivated_at = NOW() WHERE id = %s"
+            cursor.execute(update_query, (source_id,))
+            conn.commit()
+            return j(handler, {"ok": True})
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error("Failed to delete source: %s", e)
+            return j(handler, {"error": str(e)}, status=500)
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
 
     if parsed.path.startswith("/api/kanban/"):
         from api.kanban_bridge import handle_kanban_post
