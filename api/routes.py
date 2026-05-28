@@ -4617,7 +4617,10 @@ def handle_get(handler, parsed) -> bool:
                         FROM shown_topics st 
                         WHERE s.tg_chat_id IS NOT NULL 
                           AND st.source_thread_ids::text LIKE '%"' || CAST(s.tg_chat_id AS text) || ':%'
-                    ) as last_shown_at
+                    ) as last_shown_at,
+                    s.ingest_mode,
+                    s.polling_interval_sec,
+                    s.is_forum
                 FROM sources s
                 LEFT JOIN messages m ON s.id = m.source_id
                 WHERE s.active = true
@@ -4640,7 +4643,10 @@ def handle_get(handler, parsed) -> bool:
                     "message_count": row[8],
                     "total_size_mb": float(row[9]) if row[9] is not None else 0.0,
                     "latest_post_at": row[10].isoformat() if row[10] is not None else None,
-                    "last_shown_at": row[11].isoformat() if row[11] is not None else None
+                    "last_shown_at": row[11].isoformat() if row[11] is not None else None,
+                    "ingest_mode": row[12],
+                    "polling_interval_sec": row[13],
+                    "is_forum": row[14]
                 })
             return j(handler, results)
         except Exception as e:
@@ -5236,6 +5242,71 @@ def handle_post(handler, parsed) -> bool:
             if conn:
                 conn.rollback()
             logger.error("Failed to add source: %s", e)
+            return j(handler, {"error": str(e)}, status=500)
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
+
+    if parsed.path == "/api/tg-parser/sources/update":
+        source_id = body.get("id")
+        if not source_id:
+            return j(handler, {"error": "Source ID is required"}, status=400)
+            
+        title = body.get("title")
+        try:
+            priority = int(body.get("priority") or 50)
+        except ValueError:
+            priority = 50
+            
+        retention_days = body.get("retention_days")
+        if retention_days is not None:
+            try:
+                retention_days = int(retention_days)
+                if retention_days <= 0:
+                    retention_days = None
+            except ValueError:
+                retention_days = None
+                
+        ingest_mode = body.get("ingest_mode") or "polled"
+        if ingest_mode not in ("subscribed", "polled", "archived"):
+            ingest_mode = "polled"
+            
+        polling_interval_hours = body.get("polling_interval_hours")
+        polling_interval_sec = None
+        if polling_interval_hours is not None:
+            try:
+                polling_interval_hours = int(polling_interval_hours)
+                if polling_interval_hours > 0:
+                    polling_interval_sec = polling_interval_hours * 3600
+            except ValueError:
+                polling_interval_sec = None
+                
+        is_forum = bool(body.get("is_forum"))
+
+        conn = None
+        cursor = None
+        try:
+            conn = _get_parser_db_conn()
+            cursor = conn.cursor()
+            update_query = """
+                UPDATE sources 
+                SET title = %s, priority = %s, retention_days = %s, 
+                    ingest_mode = %s, polling_interval_sec = %s, is_forum = %s
+                WHERE id = %s
+            """
+            cursor.execute(update_query, (
+                title, priority, retention_days,
+                ingest_mode, polling_interval_sec, is_forum,
+                source_id
+            ))
+            conn.commit()
+            return j(handler, {"ok": True})
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error("Failed to update source: %s", e)
             return j(handler, {"error": str(e)}, status=500)
         finally:
             if cursor:

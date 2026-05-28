@@ -8019,22 +8019,45 @@ async function loadSourcesPanel(force = false) {
   }
 }
 
+let _sourcesSortColumn = 'message_count';
+let _sourcesSortDirection = 'desc';
+
 function renderSourcesTable(sources) {
   const tableBody = document.getElementById('sourcesTableBody');
   if (!tableBody) return;
   
   if (sources.length === 0) {
-    tableBody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px;">No active sources found.</td></tr>`;
+    tableBody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px;">No active sources found.</td></tr>`;
     return;
   }
+  
+  // Update sorting indicators in the header
+  ['title', 'message_count', 'latest_post_at', 'last_shown_at'].forEach(col => {
+    const iconSpan = document.getElementById(`sort_icon_${col}`);
+    if (iconSpan) {
+      if (_sourcesSortColumn === col) {
+        iconSpan.textContent = _sourcesSortDirection === 'asc' ? ' ▲' : ' ▼';
+        iconSpan.style.color = 'var(--accent)';
+      } else {
+        iconSpan.textContent = '';
+      }
+    }
+  });
   
   let html = '';
   sources.forEach(s => {
     const isPublic = s.is_public;
     const badgeClass = isPublic ? 'sources-badge public' : 'sources-badge private';
     const badgeLabel = isPublic ? 'Public' : 'Private';
-    const target = isPublic ? `@${s.tg_username}` : s.invite_link;
-    const displayTarget = isPublic ? `@${s.tg_username}` : (target && target.length > 30 ? target.slice(0, 30) + '...' : (target || '—'));
+    
+    // Making source links clickable
+    let targetLinkHtml = '—';
+    if (isPublic && s.tg_username) {
+      targetLinkHtml = `<a href="https://t.me/${esc(s.tg_username)}" target="_blank" style="color:var(--accent);text-decoration:none;font-weight:500" onclick="event.stopPropagation()">@${esc(s.tg_username)}</a>`;
+    } else if (s.invite_link) {
+      const displayLink = s.invite_link.length > 30 ? s.invite_link.slice(0, 30) + '...' : s.invite_link;
+      targetLinkHtml = `<a href="${esc(s.invite_link)}" target="_blank" style="color:var(--accent);text-decoration:none;font-weight:500" onclick="event.stopPropagation()" title="${esc(s.invite_link)}">${esc(displayLink)} 🔗</a>`;
+    }
     
     const newestPost = s.latest_post_at ? new Date(s.latest_post_at).toLocaleString() : '—';
     const lastShown = s.last_shown_at ? new Date(s.last_shown_at).toLocaleString() : 'Never';
@@ -8043,17 +8066,16 @@ function renderSourcesTable(sources) {
       <tr class="sources-row" data-id="${s.id}" style="border-bottom:1px solid var(--border)">
         <td style="padding:12px 16px;vertical-align:middle">
           <div style="font-weight:bold;color:var(--fg);font-size:13px">${esc(s.title || s.tg_username || 'Private Source')}</div>
-          <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all" title="${esc(target)}">
-            <span class="${badgeClass}" style="margin-right:6px">${badgeLabel}</span>${esc(displayTarget)}
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all">
+            <span class="${badgeClass}" style="margin-right:6px">${badgeLabel}</span>${targetLinkHtml}
           </div>
         </td>
         <td style="padding:12px 16px;text-align:right;vertical-align:middle;font-weight:500;color:var(--fg)">${s.message_count}</td>
-        <td style="padding:12px 16px;text-align:right;vertical-align:middle;color:var(--text-secondary)">${s.total_size_mb} MB</td>
         <td style="padding:12px 16px;vertical-align:middle;color:var(--text-secondary);font-size:12px">${newestPost}</td>
         <td style="padding:12px 16px;vertical-align:middle;color:var(--text-secondary);font-size:12px">${lastShown}</td>
         <td style="padding:12px 16px;text-align:center;vertical-align:middle">
           <div style="display:inline-flex;gap:6px">
-            <button onclick="editSourceRetention('${s.id}', ${s.retention_days || 0})" class="panel-head-btn" style="width:auto;height:24px;padding:0 8px;font-size:11px;border:1px solid var(--border);border-radius:4px" title="Days retention">Edit</button>
+            <button onclick="openSourceEditModal('${s.id}')" class="panel-head-btn" style="width:auto;height:24px;padding:0 8px;font-size:11px;border:1px solid var(--border);border-radius:4px">Edit</button>
             <button onclick="deleteSource('${s.id}', '${esc(s.title || s.tg_username || 'Private Source')}')" class="panel-head-btn danger" style="width:auto;height:24px;padding:0 8px;font-size:11px;color:var(--error,#f87171);border:1px solid rgba(248,113,113,0.2);border-radius:4px" title="Delete source">Delete</button>
           </div>
         </td>
@@ -8061,6 +8083,122 @@ function renderSourcesTable(sources) {
     `;
   });
   tableBody.innerHTML = html;
+}
+
+// Client-side sorting for sources table
+function sortSourcesTable(column) {
+  if (_sourcesSortColumn === column) {
+    _sourcesSortDirection = _sourcesSortDirection === 'asc' ? 'desc' : 'asc';
+  } else {
+    _sourcesSortColumn = column;
+    _sourcesSortDirection = 'desc';
+  }
+  
+  _sourcesListCached.sort((a, b) => {
+    let valA = a[column];
+    let valB = b[column];
+    
+    if (valA === null || valA === undefined) valA = '';
+    if (valB === null || valB === undefined) valB = '';
+    
+    if (column === 'title') {
+      const nameA = (a.title || a.tg_username || 'Private Source').toLowerCase();
+      const nameB = (b.title || b.tg_username || 'Private Source').toLowerCase();
+      return _sourcesSortDirection === 'asc' ? nameA.localeCompare(nameB) : nameB.localeCompare(nameA);
+    }
+    
+    if (column === 'latest_post_at' || column === 'last_shown_at') {
+      const timeA = valA ? new Date(valA).getTime() : 0;
+      const timeB = valB ? new Date(valB).getTime() : 0;
+      return _sourcesSortDirection === 'asc' ? timeA - timeB : timeB - timeA;
+    }
+    
+    if (typeof valA === 'number' && typeof valB === 'number') {
+      return _sourcesSortDirection === 'asc' ? valA - valB : valB - valA;
+    }
+    
+    const strA = String(valA).toLowerCase();
+    const strB = String(valB).toLowerCase();
+    return _sourcesSortDirection === 'asc' ? strA.localeCompare(strB) : strB.localeCompare(strA);
+  });
+  
+  renderSourcesTable(_sourcesListCached);
+}
+
+// Edit Source Modal Handlers
+function togglePollingHoursVisibility() {
+  const mode = document.getElementById('sourceEditIngestMode').value;
+  const row = document.getElementById('sourceEditPollingRow');
+  if (row) {
+    row.style.display = mode === 'polled' ? 'block' : 'none';
+  }
+}
+
+function openSourceEditModal(id) {
+  const s = _sourcesListCached.find(src => src.id === id);
+  if (!s) return;
+  
+  document.getElementById('sourceEditId').value = s.id;
+  document.getElementById('sourceEditTitle').value = s.title || '';
+  document.getElementById('sourceEditPriority').value = s.priority || 50;
+  document.getElementById('sourceEditRetention').value = s.retention_days || '';
+  document.getElementById('sourceEditIngestMode').value = s.ingest_mode || 'polled';
+  
+  const pollingHours = s.polling_interval_sec ? Math.round(s.polling_interval_sec / 3600) : 1;
+  document.getElementById('sourceEditPollingHours').value = pollingHours;
+  document.getElementById('sourceEditIsForum').checked = !!s.is_forum;
+  document.getElementById('sourceEditModalError').textContent = '';
+  
+  togglePollingHoursVisibility();
+  
+  const modal = document.getElementById('sourceEditModal');
+  if (modal) modal.hidden = false;
+}
+
+function closeSourceEditModal() {
+  const modal = document.getElementById('sourceEditModal');
+  if (modal) modal.hidden = true;
+}
+
+async function submitSourceEdit() {
+  const id = document.getElementById('sourceEditId').value;
+  const title = document.getElementById('sourceEditTitle').value.trim();
+  const priority = parseInt(document.getElementById('sourceEditPriority').value) || 50;
+  
+  let retention_days = document.getElementById('sourceEditRetention').value;
+  retention_days = retention_days ? parseInt(retention_days) : null;
+  
+  const ingest_mode = document.getElementById('sourceEditIngestMode').value;
+  
+  let polling_interval_hours = document.getElementById('sourceEditPollingHours').value;
+  polling_interval_hours = polling_interval_hours ? parseInt(polling_interval_hours) : null;
+  
+  const is_forum = document.getElementById('sourceEditIsForum').checked;
+  const errorEl = document.getElementById('sourceEditModalError');
+  
+  try {
+    const res = await api('/api/tg-parser/sources/update', {
+      method: 'POST',
+      body: JSON.stringify({
+        id,
+        title,
+        priority,
+        retention_days,
+        ingest_mode,
+        polling_interval_hours,
+        is_forum
+      })
+    });
+    
+    if (res.error) {
+      errorEl.textContent = res.error;
+    } else {
+      closeSourceEditModal();
+      await loadSourcesPanel(true);
+    }
+  } catch (e) {
+    errorEl.textContent = e.message || String(e);
+  }
 }
 
 function filterSourcesTable() {
