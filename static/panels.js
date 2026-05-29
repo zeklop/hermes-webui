@@ -8005,12 +8005,11 @@ async function loadSourcesPanel(force = false) {
     
     const activeCount = data.length;
     const totalMsgs = data.reduce((sum, s) => sum + (s.message_count || 0), 0);
-    const totalSize = data.reduce((sum, s) => sum + (s.total_size_mb || 0), 0).toFixed(2);
     
     miniStats.innerHTML = `
       <div style="display:flex;justify-content:space-between"><span>Sources:</span><span style="font-weight:bold;color:var(--fg)">${activeCount}</span></div>
       <div style="display:flex;justify-content:space-between"><span>Total Messages:</span><span style="font-weight:bold;color:var(--fg)">${totalMsgs}</span></div>
-      <div style="display:flex;justify-content:space-between"><span>Total Size:</span><span style="font-weight:bold;color:var(--fg)">${totalSize} MB</span></div>
+
     `;
     
     renderSourcesTable(data);
@@ -8076,7 +8075,7 @@ function renderSourcesTable(sources) {
         <td style="padding:12px 16px;text-align:center;vertical-align:middle">
           <div style="display:inline-flex;gap:6px">
             <button onclick="openSourceEditModal('${s.id}')" class="panel-head-btn" style="width:auto;height:24px;padding:0 8px;font-size:11px;border:1px solid var(--border);border-radius:4px">Edit</button>
-            <button onclick="deleteSource('${s.id}', '${esc(s.title || s.tg_username || 'Private Source')}')" class="panel-head-btn danger" style="width:auto;height:24px;padding:0 8px;font-size:11px;color:var(--error,#f87171);border:1px solid rgba(248,113,113,0.2);border-radius:4px" title="Delete source">Delete</button>
+
           </div>
         </td>
       </tr>
@@ -8218,87 +8217,5 @@ function filterSourcesTable() {
   renderSourcesTable(filtered);
 }
 
-async function openSourceCreate() {
-  const value = await showPromptDialog({
-    title: 'Add Source',
-    message: 'Введите @юзернейм публичного канала или инвайт-ссылку для приватного канала:',
-    placeholder: '@channel or t.me/joinchat/...'
-  });
-  
-  if (!value || !value.trim()) return;
-  
-  try {
-    const res = await api('/api/tg-parser/sources', {
-      method: 'POST',
-      body: JSON.stringify({ target: value.trim() })
-    });
-    
-    if (res && (res.success || res.ok)) {
-      showToast('Source added successfully! Resolving peer...');
-      await loadSourcesPanel(true);
-    } else {
-      showToast((res && res.error) || 'Failed to add source', 'error');
-    }
-  } catch (e) {
-    showToast('Add source: ' + e.message, 'error');
-  }
-}
 
-async function editSourceRetention(id, currentDays) {
-  const value = await showPromptDialog({
-    title: 'Days Retention',
-    message: 'Срок хранения сообщений в днях (0 для бесконечного):',
-    value: String(currentDays)
-  });
-  
-  if (value === null) return;
-  const days = parseInt(value, 10);
-  if (isNaN(days) || days < 0) {
-    showToast('Неверное количество дней', 'error');
-    return;
-  }
-  
-  try {
-    const res = await api('/api/tg-parser/sources/retention', {
-      method: 'POST',
-      body: JSON.stringify({ id, retention_days: days })
-    });
-    
-    if (res && (res.success || res.ok)) {
-      showToast('Retention period updated');
-      await loadSourcesPanel(true);
-    } else {
-      showToast((res && res.error) || 'Failed to update retention', 'error');
-    }
-  } catch (e) {
-    showToast('Update retention: ' + e.message, 'error');
-  }
-}
 
-async function deleteSource(id, name) {
-  const ok = await showConfirmDialog({
-    title: 'Delete Source',
-    message: `Вы уверены, что хотите удалить (деактивировать) источник "${name}"?`,
-    confirmLabel: 'Удалить',
-    danger: true,
-    focusCancel: true
-  });
-  
-  if (!ok) return;
-  
-  try {
-    const res = await api('/api/tg-parser/sources/delete', {
-      method: 'POST',
-      body: JSON.stringify({ id })
-    });
-    
-    if (res && (res.success || res.ok)) {
-      showToast('Source deactivated successfully');
-      await loadSourcesPanel(true);
-    } else {
-      showToast((res && res.error) || 'Failed to delete source', 'error');
-    }
-  } catch (e) {
-    showToast('Delete source: ' + e.message, 'error');
-  }
-}

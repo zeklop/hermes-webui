@@ -3788,6 +3788,9 @@ def _serve_manifest(handler) -> bool:
     return j(handler, {"error": "not found"}, status=404)
 
 
+import functools as _functools
+
+@_functools.lru_cache(maxsize=1)
 def _get_parser_db_url() -> str:
     env_path = "/opt/tg-parser/.env"
     if os.path.exists(env_path):
@@ -3802,24 +3805,36 @@ def _get_parser_db_url() -> str:
                         return val
         except Exception as e:
             logger.error("Failed to read database url from %s: %s", env_path, e)
-    return "postgresql+asyncpg://postgres:postgres@localhost:5432/tg_parser"
+    raise RuntimeError("DATABASE_URL not found in " + env_path)
 
 
-def _get_parser_db_conn():
-    import psycopg2
+@_functools.lru_cache(maxsize=1)
+def _parser_db_pool():
+    import psycopg2.pool as _pgpool
     db_url = _get_parser_db_url()
     if "postgresql+asyncpg://" in db_url:
         db_url = db_url.replace("postgresql+asyncpg://", "postgresql://")
     elif "postgres+asyncpg://" in db_url:
         db_url = db_url.replace("postgres+asyncpg://", "postgresql://")
-    
-    # Заменяем хост postgres на localhost для работы вне Docker-окружения
     if "@postgres:" in db_url:
         db_url = db_url.replace("@postgres:", "@localhost:")
     elif "@postgres/" in db_url:
         db_url = db_url.replace("@postgres/", "@localhost/")
-        
-    return psycopg2.connect(db_url)
+    return _pgpool.ThreadedConnectionPool(minconn=1, maxconn=5, dsn=db_url, connect_timeout=3)
+
+
+def _get_parser_db_conn():
+    return _parser_db_pool().getconn()
+
+
+def _put_parser_db_conn(conn):
+    try:
+        _parser_db_pool().putconn(conn)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def handle_get(handler, parsed) -> bool:
@@ -4610,14 +4625,8 @@ def handle_get(handler, parsed) -> bool:
                     s.priority, 
                     s.retention_days,
                     COUNT(m.id) as message_count,
-                    ROUND(COALESCE(SUM(OCTET_LENGTH(m.text)), 0) / 1024.0 / 1024.0, 2) as total_size_mb,
                     MAX(m.posted_at) as latest_post_at,
-                    (
-                        SELECT MAX(st.last_shown_at) 
-                        FROM shown_topics st 
-                        WHERE s.tg_chat_id IS NOT NULL 
-                          AND st.source_thread_ids::text LIKE '%"' || CAST(s.tg_chat_id AS text) || ':%'
-                    ) as last_shown_at,
+                    s.last_shown_at,
                     s.ingest_mode,
                     s.polling_interval_sec,
                     s.is_forum
@@ -4641,12 +4650,11 @@ def handle_get(handler, parsed) -> bool:
                     "priority": row[6],
                     "retention_days": row[7],
                     "message_count": row[8],
-                    "total_size_mb": float(row[9]) if row[9] is not None else 0.0,
-                    "latest_post_at": row[10].isoformat() if row[10] is not None else None,
-                    "last_shown_at": row[11].isoformat() if row[11] is not None else None,
-                    "ingest_mode": row[12],
-                    "polling_interval_sec": row[13],
-                    "is_forum": row[14]
+                    "latest_post_at": row[9].isoformat() if row[9] is not None else None,
+                    "last_shown_at": row[10].isoformat() if row[10] is not None else None,
+                    "ingest_mode": row[11],
+                    "polling_interval_sec": row[12],
+                    "is_forum": row[13]
                 })
             return j(handler, results)
         except Exception as e:
@@ -4656,7 +4664,7 @@ def handle_get(handler, parsed) -> bool:
             if cursor:
                 cursor.close()
             if conn:
-                conn.close()
+                _put_parser_db_conn(conn)
 
     if parsed.path == "/api/sessions/search":
         return _handle_sessions_search(handler, parsed)
@@ -5170,85 +5178,6 @@ def handle_post(handler, parsed) -> bool:
         result = repair_safe_session_recovery(SESSION_DIR, state_db_path=_active_state_db_path())
         return j(handler, result, status=200 if result.get("clean") else 409)
 
-    if parsed.path == "/api/tg-parser/sources":
-        input_target = str(body.get("target") or "").strip()
-        priority = int(body.get("priority") or 50)
-        retention_days = body.get("retention_days")
-        if retention_days is not None:
-            try:
-                retention_days = int(retention_days)
-            except ValueError:
-                retention_days = None
-
-        if not input_target:
-            return j(handler, {"error": "Target (username or invite link) is required"}, status=400)
-
-        conn = None
-        cursor = None
-        try:
-            conn = _get_parser_db_conn()
-            cursor = conn.cursor()
-
-            is_public = True
-            tg_username = None
-            invite_link = None
-
-            if "t.me/" in input_target or "telegram.me/" in input_target:
-                if "/joinchat/" in input_target or "/+" in input_target:
-                    is_public = False
-                    invite_link = input_target
-                else:
-                    parts = input_target.split("/")
-                    username = parts[-1].strip()
-                    if "?" in username:
-                        username = username.split("?")[0]
-                    tg_username = username.lower()
-            elif input_target.startswith("@"):
-                tg_username = input_target[1:].strip().lower()
-            elif "+" in input_target or "joinchat" in input_target:
-                is_public = False
-                invite_link = input_target
-            else:
-                tg_username = input_target.strip().lower()
-
-            source_id = str(uuid.uuid4())
-            title = tg_username or ("Private Channel (Pending)" if not is_public else "Pending Source")
-            
-            insert_query = """
-                INSERT INTO sources (
-                    id, source_type, tg_username, invite_link, is_public, title, 
-                    ingest_mode, priority, retention_days, active, resolve_error_count, is_forum
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                )
-            """
-            cursor.execute(insert_query, (
-                source_id,
-                "broadcast_channel",
-                tg_username,
-                invite_link,
-                is_public,
-                title,
-                "polled",
-                priority,
-                retention_days,
-                True,
-                0,
-                False
-            ))
-            conn.commit()
-            return j(handler, {"ok": True, "id": source_id, "title": title})
-        except Exception as e:
-            if conn:
-                conn.rollback()
-            logger.error("Failed to add source: %s", e)
-            return j(handler, {"error": str(e)}, status=500)
-        finally:
-            if cursor:
-                cursor.close()
-            if conn:
-                conn.close()
-
     if parsed.path == "/api/tg-parser/sources/update":
         source_id = body.get("id")
         if not source_id:
@@ -5283,7 +5212,27 @@ def handle_post(handler, parsed) -> bool:
             except ValueError:
                 polling_interval_sec = None
                 
-        is_forum = bool(body.get("is_forum"))
+        raw_is_forum = body.get("is_forum")
+        if raw_is_forum is True or raw_is_forum is False:
+            is_forum = raw_is_forum
+        elif isinstance(raw_is_forum, str):
+            is_forum = raw_is_forum.lower() in ("true", "1", "yes", "on")
+        else:
+            is_forum = False
+
+        errors = []
+        if not title or not str(title).strip():
+            errors.append("title required")
+        if not (1 <= priority <= 100):
+            errors.append("priority out of [1..100]")
+        if retention_days is not None and not (1 <= retention_days <= 365):
+            errors.append("retention_days out of [1..365]")
+        if polling_interval_hours is not None and polling_interval_sec is None:
+            errors.append("polling_interval_hours must be 1..168")
+        elif polling_interval_hours is not None and not (1 <= polling_interval_hours <= 168):
+            errors.append("polling_interval_hours out of [1..168]")
+        if errors:
+            return j(handler, {"error": "; ".join(errors)}, status=400)
 
         conn = None
         cursor = None
@@ -5301,6 +5250,9 @@ def handle_post(handler, parsed) -> bool:
                 ingest_mode, polling_interval_sec, is_forum,
                 source_id
             ))
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return j(handler, {"error": "source not found"}, status=404)
             conn.commit()
             return j(handler, {"ok": True})
         except Exception as e:
@@ -5312,66 +5264,7 @@ def handle_post(handler, parsed) -> bool:
             if cursor:
                 cursor.close()
             if conn:
-                conn.close()
-
-    if parsed.path == "/api/tg-parser/sources/retention":
-        source_id = body.get("id")
-        retention_days = body.get("retention_days")
-        if not source_id:
-            return j(handler, {"error": "Source ID is required"}, status=400)
-        
-        if retention_days is not None:
-            try:
-                retention_days = int(retention_days)
-                if retention_days <= 0:
-                    retention_days = None
-            except ValueError:
-                retention_days = None
-
-        conn = None
-        cursor = None
-        try:
-            conn = _get_parser_db_conn()
-            cursor = conn.cursor()
-            update_query = "UPDATE sources SET retention_days = %s WHERE id = %s"
-            cursor.execute(update_query, (retention_days, source_id))
-            conn.commit()
-            return j(handler, {"ok": True})
-        except Exception as e:
-            if conn:
-                conn.rollback()
-            logger.error("Failed to update retention: %s", e)
-            return j(handler, {"error": str(e)}, status=500)
-        finally:
-            if cursor:
-                cursor.close()
-            if conn:
-                conn.close()
-
-    if parsed.path == "/api/tg-parser/sources/delete":
-        source_id = body.get("id")
-        if not source_id:
-            return j(handler, {"error": "Source ID is required"}, status=400)
-
-        conn = None
-        cursor = None
-        try:
-            conn = _get_parser_db_conn()
-            cursor = conn.cursor()
-            update_query = "UPDATE sources SET active = false, deactivated_at = NOW() WHERE id = %s"
-            cursor.execute(update_query, (source_id,))
-            conn.commit()
-            return j(handler, {"ok": True})
-        except Exception as e:
-            if conn:
-                conn.rollback()
-            logger.error("Failed to delete source: %s", e)
-            return j(handler, {"error": str(e)}, status=500)
-        finally:
-            if cursor:
-                cursor.close()
-            if conn:
-                conn.close()
+                _put_parser_db_conn(conn)
 
     if parsed.path.startswith("/api/kanban/"):
         from api.kanban_bridge import handle_kanban_post

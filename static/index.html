@@ -310,7 +310,7 @@
         <span>Sources</span>
         <div class="panel-head-actions">
           <button class="panel-head-btn has-tooltip has-tooltip--bottom" onclick="loadSourcesPanel(true)" data-tooltip="Refresh sources" aria-label="Refresh sources"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
-          <button class="panel-head-btn has-tooltip has-tooltip--bottom" onclick="openSourceCreate()" data-tooltip="Add Source" aria-label="Add Source"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+
         </div>
       </div>
       <div style="padding:12px;display:flex;flex-direction:column;gap:12px" id="sourcesSidebarContent">
@@ -882,11 +882,7 @@
           <div class="main-view-title">Telegram Sources</div>
           <div style="font-size:12px;color:var(--muted);margin-top:2px">Управление источниками, объемом данных и показами в дайджестах</div>
         </div>
-        <div class="main-view-actions">
-          <button type="button" class="panel-head-btn" onclick="openSourceCreate()" style="width:auto;padding:0 12px;gap:6px;display:inline-flex;align-items:center;height:32px;font-size:12px;font-weight:500;background:var(--accent);color:#fff;border-radius:6px;cursor:pointer;border:none;">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> Add Source
-          </button>
-        </div>
+
       </div>
       <div class="main-view-content" id="sourcesMainContent" style="padding:20px;overflow-y:auto;background:var(--background)">
         <div style="background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.03)">
